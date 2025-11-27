@@ -1,0 +1,169 @@
+// Software-PWM irrigation + rotation control (ESP32) — no ledc() calls
+// Pins - change if you wired differently
+const int SOIL_PIN = 34;      // analog input (ADC1)
+const int P_IN1   = 26;      // pump direction A
+const int P_IN2   = 27;      // pump direction B
+const int P_ENA   = 25;      // pump enable (software PWM)
+const int R_IN3   = 12;      // rotation direction A
+const int R_IN4   = 14;      // rotation direction B
+const int R_ENB   = 33;      // rotation enable (software PWM)
+
+// Soil threshold (0..4095). Calibrate: put sensor in water and in dry soil and adjust.
+const int DRY_THRESHOLD = 2000; // if soilVal > threshold => dry (you measured 1237 in water earlier)
+
+// PWM settings (software)
+const unsigned long PWM_FREQ_HZ = 500;   // target freq (Hz) for software PWM
+const int PWM_RESOLUTION = 255;          // duty range 0..255
+const int PWM_MEDIUM = 150;              // ~medium speed (0..255). Adjust to taste.
+
+// Struct to manage one software PWM channel (non-blocking)
+struct SoftPWM {
+  int pin = -1;
+  int duty = 0;            // 0..PWM_RESOLUTION
+  unsigned long period_us = 1000000UL / PWM_FREQ_HZ;
+  unsigned long on_time_us = 0;
+  unsigned long next_toggle_us = 0;
+  bool state = false;
+  void begin(int p) {
+    pin = p;
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, LOW);
+    state = false;
+    on_time_us = (period_us * duty) / PWM_RESOLUTION;
+    next_toggle_us = micros();
+  }
+  void setDuty(int d) {
+    if (d < 0) d = 0;
+    if (d > PWM_RESOLUTION) d = PWM_RESOLUTION;
+    duty = d;
+    on_time_us = (period_us * duty) / PWM_RESOLUTION;
+    // reset timers to avoid glitch
+    next_toggle_us = micros();
+    if (duty == 0) { digitalWrite(pin, LOW); state = false; }
+    else if (duty == PWM_RESOLUTION) { digitalWrite(pin, HIGH); state = true; }
+  }
+  void update() {
+    if (duty == 0 || duty == PWM_RESOLUTION) return; // nothing to do (constant)
+    unsigned long now = micros();
+    if (now < next_toggle_us) return;
+    if (!state) {
+      // currently LOW, time to go HIGH for on_time
+      digitalWrite(pin, HIGH);
+      state = true;
+      next_toggle_us = now + on_time_us;
+      // if on_time_us == 0 then immediately flip
+      if (on_time_us == 0) {
+        digitalWrite(pin, LOW);
+        state = false;
+        next_toggle_us = now + (period_us - on_time_us);
+      }
+    } else {
+      // currently HIGH, time to go LOW for rest of period
+      digitalWrite(pin, LOW);
+      state = false;
+      next_toggle_us = now + (period_us - on_time_us);
+    }
+  }
+  void forceOff() { digitalWrite(pin, LOW); state = false; }
+  void forceOn()  { digitalWrite(pin, HIGH); state = true; }
+};
+
+SoftPWM pwmPump, pwmRot;
+
+unsigned long lastSensorTime = 0;
+const unsigned long SENSOR_INTERVAL_MS = 500; // sample every 500ms
+
+void setup() {
+  Serial.begin(115200);
+  delay(100);
+
+  // dir pins
+  pinMode(P_IN1, OUTPUT);
+  pinMode(P_IN2, OUTPUT);
+  pinMode(R_IN3, OUTPUT);
+  pinMode(R_IN4, OUTPUT);
+
+  // ensure motors off at start
+  digitalWrite(P_IN1, LOW);
+  digitalWrite(P_IN2, LOW);
+  digitalWrite(R_IN3, LOW);
+  digitalWrite(R_IN4, LOW);
+
+  // setup software PWM objects
+  pwmPump.begin(P_ENA);
+  pwmRot.begin(R_ENB);
+  pwmPump.setDuty(0);
+  pwmRot.setDuty(0);
+
+  Serial.println("System ready. Monitoring soil...");
+}
+
+int readSoilAvg(int samples=8) {
+  long sum = 0;
+  for (int i=0;i<samples;i++){
+    sum += analogRead(SOIL_PIN);
+    delay(5);
+  }
+  return (int)(sum / samples);
+}
+
+bool pumpRunning = false;
+
+void startPumpForward(int pwmValue) {
+  // set direction for pump forward
+  digitalWrite(P_IN1, HIGH);
+  digitalWrite(P_IN2, LOW);
+  pwmPump.setDuty(pwmValue);
+  // if pwmValue==0 still set so no output
+  pumpRunning = (pwmValue>0);
+}
+
+void stopPump() {
+  pwmPump.setDuty(0);
+  // ensure drive lines off
+  digitalWrite(P_IN1, LOW);
+  digitalWrite(P_IN2, LOW);
+  pumpRunning = false;
+}
+
+void startRotation(int pwmValue) {
+  // set direction for rotation (example: forward)
+  digitalWrite(R_IN3, HIGH);
+  digitalWrite(R_IN4, LOW);
+  pwmRot.setDuty(pwmValue);
+}
+
+void stopRotation() {
+  pwmRot.setDuty(0);
+  digitalWrite(R_IN3, LOW);
+  digitalWrite(R_IN4, LOW);
+}
+
+void loop() {
+  // always update software PWM channels
+  pwmPump.update();
+  pwmRot.update();
+
+  unsigned long now = millis();
+  if (now - lastSensorTime >= SENSOR_INTERVAL_MS) {
+    lastSensorTime = now;
+    int soilVal = readSoilAvg(6); // 6 samples
+    Serial.print("Soil: "); Serial.println(soilVal); // lower value = wetter (calibrate)
+    // Decide with threshold: adapt if your sensor returns lower in water.
+    // Based on your earlier note: "When it's in water it's showing 1237" -> lower = wetter
+    if (soilVal > DRY_THRESHOLD) {
+      // DRY => start pumping and rotation
+      if (!pumpRunning) {
+        Serial.println("Soil dry -> START pump + rotation");
+      }
+      startPumpForward(PWM_MEDIUM);
+      startRotation(PWM_MEDIUM);
+    } else {
+      if (pumpRunning) Serial.println("Soil wet -> STOP pump + rotation");
+      stopPump();
+      stopRotation();
+    }
+  }
+
+  // you can put other code here — PWM still runs because pwm.update() is called every loop
+}
